@@ -1,4 +1,5 @@
 /** @jsxImportSource @opentui/solid */
+import { createSignal } from "solid-js"
 import { Plugin } from "@opencode/plugin/tui"
 import { Quota, type QuotaService } from "./rpc.js"
 
@@ -21,6 +22,18 @@ const DANGER_AT = 95
 const FEEDBACK_FALLBACK = { success: "#7fd88f", warning: "#f5a742", error: "#e06c75" }
 
 const BAR_WIDTH = 10
+
+// Progressively simpler layouts for the one-line footer. The first one that fits the measured width wins.
+type WindowView = { short: string; percent: number; eta: string; fg: string }
+type WindowStyle = { bar: number; eta: boolean; label: boolean; sep: string; lead: string }
+const FOOTER_STYLES: WindowStyle[] = [
+  { bar: 10, eta: true, label: true, sep: "  ·  ", lead: "  " },
+  { bar: 8, eta: true, label: true, sep: " · ", lead: "  " },
+  { bar: 6, eta: true, label: true, sep: " · ", lead: "  " },
+  { bar: 4, eta: true, label: true, sep: " · ", lead: "  " },
+  { bar: 0, eta: true, label: true, sep: " · ", lead: "  " },
+  { bar: 0, eta: false, label: true, sep: " · ", lead: "  " },
+]
 
 const Parts = (parts: Part[]) =>
   parts.map((part) => (
@@ -155,44 +168,113 @@ export default Plugin.define({
       ].filter((part) => part.text.length > 0)
     }
 
-    // Quota of the current conversation's model: only the windows the user enabled, nothing when unknown or failing.
-    // Each window is drawn in a single level color (name, bar and reset time) so it reads as one unit.
-    const footerParts = (): Part[] => {
-      // With the sidebar open the same data is shown there, so the top line steps aside.
-      if (!showQuota() || ui.sidebar) return []
-      const { provider, model, name } = modelRef()
-      const service = state.services.find((s) => s.providers.includes(provider))
-      // A rate limited service still shows its last data (or just the wait); any other error shows nothing.
-      if (!service || (service.error && service.retryAt === undefined)) return []
-      const now = state.now
-      const parts: Part[] = []
-      const separator = () => parts.push({ text: "  ·  ", fg: mutedColor() })
-      // A window for one model (e.g. "Fable") shows when the selected model's id or name contains it, any case.
+    const currentService = (): QuotaService | undefined => {
+      const { provider } = modelRef()
+      return state.services.find((s) => s.providers.includes(provider))
+    }
+
+    // A window for one model (e.g. "Fable") shows when the selected model's id or name contains it, any case.
+    const windowViews = (service: QuotaService): WindowView[] => {
+      const { model, name } = modelRef()
       const selected = `${model} ${name}`.toLowerCase()
-      service.windows
+      return service.windows
         .filter((w) => !w.scoped || selected.includes(w.label.toLowerCase()))
-        .forEach((w, index) => {
-          if (index > 0) separator()
-          const fg = colorFor(w.usedPercent)
-          parts.push({ text: `${SHORT[w.label] ?? w.label} `, fg }, ...barParts(w.usedPercent), {
-            text: ` ${eta(w.resetsAt, now)}`,
-            fg,
-          })
-        })
+        .map((w) => ({
+          short: SHORT[w.label] ?? w.label,
+          percent: w.usedPercent,
+          eta: eta(w.resetsAt, state.now),
+          fg: colorFor(w.usedPercent),
+        }))
+    }
+
+    const extraParts = (service: QuotaService): Part[] => {
+      const now = state.now
+      const extras: Part[] = []
       const note = limitNote(service, now)
-      if (note) {
-        if (parts.length > 0) separator()
-        parts.push({ text: note, fg: feedback("warning") })
-      }
+      if (note) extras.push({ text: note, fg: feedback("warning") })
       const alertMs = settings.resetAlertHours * 3_600_000
       if (alertMs > 0) {
         const next = service.resetExpiries?.find((ms) => ms > now)
         if (next !== undefined && next - now < alertMs) {
-          if (parts.length > 0) separator()
-          parts.push({ text: `reset expires in ${eta(next, now)}`, fg: feedback("warning") })
+          extras.push({ text: `reset expires in ${eta(next, now)}`, fg: feedback("warning") })
         }
       }
-      return parts.length > 0 ? [{ text: "  ", fg: mutedColor() }, ...parts] : []
+      return extras
+    }
+
+    const windowParts = (windows: WindowView[], style: WindowStyle): Part[] => {
+      const parts: Part[] = style.lead ? [{ text: style.lead, fg: mutedColor() }] : []
+      windows.forEach((w, index) => {
+        if (index > 0) parts.push({ text: style.sep, fg: mutedColor() })
+        if (style.bar > 0) {
+          if (style.label) parts.push({ text: `${w.short} `, fg: w.fg })
+          parts.push(...barParts(w.percent, style.bar))
+          if (style.eta) parts.push({ text: ` ${w.eta}`, fg: w.fg })
+          return
+        }
+        parts.push({ text: `${style.label ? `${w.short} ` : ""}${Math.round(w.percent)}%`, fg: w.fg })
+        if (style.eta) parts.push({ text: ` ${w.eta}`, fg: w.fg })
+      })
+      return parts
+    }
+
+    const withExtras = (body: Part[], extras: Part[], sep: string): Part[] => {
+      const parts = [...body]
+      for (const extra of extras) {
+        if (parts.length > 0) parts.push({ text: sep, fg: mutedColor() })
+        parts.push(extra)
+      }
+      return parts
+    }
+
+    const textWidth = (parts: Part[]) => parts.reduce((total, part) => total + [...part.text].length, 0)
+
+    // Quota of the current conversation's model: only the windows the user enabled, nothing when unknown or failing.
+    // Each window is drawn in a single level color (name, bar and reset time) so it reads as one unit.
+    // The available width is measured by the slot box; the richest layout that fits on one line wins.
+    const footerParts = (width: number): Part[] => {
+      // With the sidebar open the same data is shown there, so the top line steps aside.
+      if (width <= 0 || !showQuota() || ui.sidebar) return []
+      const service = currentService()
+      // A rate limited service still shows its last data (or just the wait); any other error shows nothing.
+      if (!service || (service.error && service.retryAt === undefined)) return []
+      const windows = windowViews(service)
+      const extras = extraParts(service)
+      if (windows.length === 0 && extras.length === 0) return []
+      const available = Math.max(0, width - 1)
+      const fits = (parts: Part[]) => textWidth(parts) <= available
+
+      // Without windows there is nothing to shrink; show the warnings if they fit, clipped otherwise.
+      if (windows.length === 0) {
+        const candidate = withExtras([], extras, " · ")
+        return fits(candidate) ? candidate : extras.slice(0, 1)
+      }
+
+      for (const style of FOOTER_STYLES) {
+        const candidate = withExtras(windowParts(windows, style), extras, style.sep)
+        if (fits(candidate)) return candidate
+      }
+
+      // Drop trailing windows before dropping labels, so a narrow footer stays readable.
+      const compact = FOOTER_STYLES[FOOTER_STYLES.length - 1]
+      for (let count = windows.length - 1; count >= 1; count--) {
+        const candidate = withExtras(windowParts(windows.slice(0, count), compact), extras, compact.sep)
+        if (fits(candidate)) return candidate
+      }
+
+      // Extremely narrow: keep a warning if there is one; otherwise the most used window and finally its percentage.
+      if (extras.length > 0) {
+        const candidate = withExtras([], extras, " · ")
+        return fits(candidate) ? candidate : extras.slice(0, 1)
+      }
+      const top = windows.toSorted((a, b) => b.percent - a.percent)[0]
+      if (top) {
+        for (const label of [`${top.short} ${Math.round(top.percent)}%`, `${Math.round(top.percent)}%`]) {
+          const candidate: Part[] = [{ text: ` ${label}`, fg: top.fg }]
+          if (fits(candidate)) return candidate
+        }
+      }
+      return []
     }
 
     // One provider's block: the title in the text color so it stands out, then each window in its level color.
@@ -315,18 +397,32 @@ export default Plugin.define({
       ],
     }))
 
-    const unregisterSlot = context.ui.slot({
-      append: FOOTER_SLOT,
-      // An empty <text> still takes a row, so with nothing to show the box has no children at all.
-      render: () => (
-        <box flexDirection="row">
-          {footerParts().map((part) => (
+    const Footer = () => {
+      const [width, setWidth] = createSignal(0)
+      return (
+        <box
+          flexDirection="row"
+          flexWrap="nowrap"
+          overflow="hidden"
+          width="100%"
+          onSizeChange={function () {
+            const next = this.width
+            if (Number.isFinite(next) && next > 0 && next !== width()) setWidth(next)
+          }}
+        >
+          {footerParts(width()).map((part) => (
             <text fg={part.fg} bg={part.bg}>
               {part.text}
             </text>
           ))}
         </box>
-      ),
+      )
+    }
+
+    const unregisterSlot = context.ui.slot({
+      append: FOOTER_SLOT,
+      // An empty box takes no row; the component measures the slot width before choosing a layout.
+      render: () => <Footer />,
     })
     const unregisterSidebar = context.ui.slot({
       append: "sidebar.content",

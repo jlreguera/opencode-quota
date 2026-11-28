@@ -22,6 +22,10 @@ Usage bars and reset times for the current model appear above the prompt:
 
 ![Example quota status above the prompt](docs/images/quota-status.svg)
 
+The line adapts to the available width: it shortens the bars, then drops
+reset times, then keeps only the leading windows, and finally shows a single
+percentage.
+
 When the sidebar is open, the quota appears there instead:
 
 ![Example quota in the sidebar](docs/images/quota-sidebar.svg)

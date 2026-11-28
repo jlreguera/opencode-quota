@@ -60,19 +60,23 @@ const clipText = (text: string, max: number): string => {
 const padCells = (text: string, width: number) => text + " ".repeat(Math.max(0, width - cellWidth(text)))
 
 const clipPart = (part: Part, max: number): Part[] => {
-  // A lone ellipsis is worse than showing nothing, so require a little real content.
-  if (max < 4) return []
-  const text = clipText(part.text, max)
+  // Notices end with their useful duration ("retry 4m", "credit 30m"). Keep that token when the full
+  // text does not fit instead of returning a meaningless prefix such as "cre…".
+  if (max < 2) return []
+  if (cellWidth(part.text) <= max) return [part]
+  const tail = part.text.split(/\s+/).at(-1) ?? ""
+  const text = tail && cellWidth(tail) <= max ? tail : clipText(part.text, max)
   return text ? [{ ...part, text }] : []
 }
 
-// Scoped windows are labelled with a model display name. The footer needs a stable short label; the
-// sidebar and /quota keep the provider's full label.
+// Provider labels are usually short, but scoped windows carry a model display name. Collapse whitespace
+// (including newlines) so no label can break the one-line footer; a blank label falls back to "?".
+const displayLabel = (label: string) => label.replace(/\s+/g, " ").trim() || "?"
+
 const shortLabel = (label: string): string => {
   const known = SHORT[label]
   if (known) return known
-  const first = label.trim().split(/\s+/)[0]
-  return first ? clipText(first, 8) : ""
+  return clipText(displayLabel(label).split(" ")[0], 8)
 }
 
 // Progressively simpler layouts for the one-line footer. The first one that fits the measured width wins.
@@ -246,19 +250,17 @@ export default Plugin.define({
     }
 
     const windowViews = (service: QuotaService): WindowView[] => {
-      const views = visibleWindows(service)
-        .map((w) => {
-          const percent = w.usedPercent
-          return {
-            label: w.label,
-            short: shortLabel(w.label),
-            percent,
-            resetsAt: w.resetsAt,
-            eta: w.resetsAt === null ? undefined : eta(w.resetsAt, state.now),
-            fg: colorFor(percent),
-          }
-        })
-        .filter((view) => view.short !== "")
+      const views = visibleWindows(service).map((w) => {
+        const percent = w.usedPercent
+        return {
+          label: displayLabel(w.label),
+          short: shortLabel(w.label),
+          percent,
+          resetsAt: w.resetsAt,
+          eta: w.resetsAt === null ? undefined : eta(w.resetsAt, state.now),
+          fg: colorFor(percent),
+        }
+      })
       // Two scoped labels can share their first word (e.g. two "Claude" models). Keep enough of the
       // full label to tell them apart when that happens.
       const counts = new Map<string, number>()
@@ -273,6 +275,7 @@ export default Plugin.define({
       const hours = resetAlertHours()
       if (hours <= 0) return undefined
       const alertMs = hours * 3_600_000
+      if (!Number.isFinite(alertMs)) return undefined
       const next = service.resetExpiries?.find((ms) => ms > now)
       if (next === undefined || next - now >= alertMs) return undefined
       const time = eta(next, now)
@@ -365,7 +368,20 @@ export default Plugin.define({
             attempt(body, [alert.short])
           if (candidate) return candidate
         }
-        // A long top label can still be too wide as a group; try the ranked windows one at a time.
+        // A long top label can still be too wide as a group. Keep the most used percentage bare before
+        // falling back to a lower-ranked labelled window or the alert alone.
+        const topWindow = ranked[0]
+        if (topWindow) {
+          const bare = withExtras(
+            [
+              { text: FOOTER_LEAD, fg: mutedColor() },
+              { text: `${Math.round(topWindow.percent)}%`, fg: topWindow.fg },
+            ],
+            [alert.short],
+            " · ",
+          )
+          if (fits(bare)) return bare
+        }
         for (const window of ranked) {
           const candidate = attempt([window], [alert.short])
           if (candidate) return candidate
@@ -388,14 +404,14 @@ export default Plugin.define({
           if (fits(candidate)) return candidate
         }
       }
-      if (note) {
-        const clipped = clipPart(note, available)
-        if (clipped.length > 0) return clipped
-      }
       if (alert) {
         const clippedShort = clipPart(alert.short, available)
         if (clippedShort.length > 0) return clippedShort
         const clipped = clipPart(alert.full, available)
+        if (clipped.length > 0) return clipped
+      }
+      if (note) {
+        const clipped = clipPart(note, available)
         if (clipped.length > 0) return clipped
       }
       return []
@@ -418,7 +434,7 @@ export default Plugin.define({
             return (
               <box flexDirection="row">
                 {Parts([
-                  { text: `  ${padCells(w.label, labelWidth)}  `, fg },
+                  { text: `  ${padCells(displayLabel(w.label), labelWidth)}  `, fg },
                   ...barParts(w.usedPercent),
                   { text: compact ? ` ${time}` : `  reset ${time}`, fg },
                 ])}
@@ -437,7 +453,7 @@ export default Plugin.define({
       const service = currentService()
       if (!service) return null
       const windows = visibleWindows(service)
-      const labelWidth = Math.max(0, ...windows.map((w) => cellWidth(w.label)))
+      const labelWidth = Math.max(0, ...windows.map((w) => cellWidth(displayLabel(w.label))))
       // Reading state.now also makes the block re-render each minute, keeping the times current.
       const etaWidth = Math.max(0, ...windows.map((w) => cellWidth(eta(w.resetsAt, state.now))))
       return serviceBlock({ ...service, windows }, labelWidth, etaWidth, true)
@@ -447,7 +463,7 @@ export default Plugin.define({
     const showPanel = (services: QuotaService[]) => {
       const windows = services.flatMap((service) => service.windows)
       // One set of column widths for every service so the columns line up across blocks.
-      const labelWidth = Math.max(0, ...windows.map((w) => cellWidth(w.label)))
+      const labelWidth = Math.max(0, ...windows.map((w) => cellWidth(displayLabel(w.label))))
       const etaWidth = Math.max(0, ...windows.map((w) => cellWidth(eta(w.resetsAt))))
       const base = textColor()
       // Elements can only be created while the dialog renders, so the blocks are built inside this callback.
@@ -528,14 +544,8 @@ export default Plugin.define({
 
     const Footer = () => {
       const [width, setWidth] = createSignal(0)
-      let root: any
-      onMount(() => {
-        const next = root?.getLayout().width
-        if (typeof next === "number" && next > 0 && next !== width()) setWidth(next)
-      })
       return (
         <box
-          ref={(value: any) => (root = value)}
           flexDirection="row"
           flexWrap="no-wrap"
           overflow="hidden"

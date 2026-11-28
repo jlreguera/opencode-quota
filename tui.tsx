@@ -23,6 +23,8 @@ const FEEDBACK_FALLBACK = { success: "#7fd88f", warning: "#f5a742", error: "#e06
 
 const BAR_WIDTH = 10
 const FOOTER_LEAD = "  "
+// A reset credit further away than this is not worth an alert; it would squeeze out the usage line.
+const MAX_ALERT_HOURS = 24 * 365
 
 // OpenCode runs the TUI in Bun. stringWidth is the renderer's cell count: wide glyphs take two cells and
 // combining marks take none, unlike String.length.
@@ -60,13 +62,12 @@ const clipText = (text: string, max: number): string => {
 const padCells = (text: string, width: number) => text + " ".repeat(Math.max(0, width - cellWidth(text)))
 
 const clipPart = (part: Part, max: number): Part[] => {
-  // Notices end with their useful duration ("retry 4m", "credit 30m"). Keep that token when the full
-  // text does not fit instead of returning a meaningless prefix such as "cre…".
+  // Notices end with their useful duration ("retry 4m", "credit 30m"). Show that token alone; a prefix
+  // such as "cre…" says nothing, so hide the notice when even the duration does not fit.
   if (max < 2) return []
   if (cellWidth(part.text) <= max) return [part]
   const tail = part.text.split(/\s+/).at(-1) ?? ""
-  const text = tail && cellWidth(tail) <= max ? tail : clipText(part.text, max)
-  return text ? [{ ...part, text }] : []
+  return tail && cellWidth(tail) <= max ? [{ ...part, text: tail }] : []
 }
 
 // Provider labels are usually short, but scoped windows carry a model display name. Collapse whitespace
@@ -74,9 +75,10 @@ const clipPart = (part: Part, max: number): Part[] => {
 const displayLabel = (label: string) => label.replace(/\s+/g, " ").trim() || "?"
 
 const shortLabel = (label: string): string => {
-  const known = SHORT[label]
+  const normalized = displayLabel(label)
+  const known = Object.hasOwn(SHORT, normalized) ? SHORT[normalized] : undefined
   if (known) return known
-  return clipText(displayLabel(label).split(" ")[0], 8)
+  return clipText(normalized.split(" ")[0] ?? "", 8)
 }
 
 // Progressively simpler layouts for the one-line footer. The first one that fits the measured width wins.
@@ -142,7 +144,7 @@ export default Plugin.define({
     // Normalise a persisted value once: a hand-edited "6" must mean the same in the alert and the dialog.
     const resetAlertHours = () => {
       const value = Number(settings.resetAlertHours)
-      return Number.isFinite(value) && value >= 0 ? value : 0
+      return Number.isFinite(value) && value >= 0 ? Math.min(value, MAX_ALERT_HOURS) : 0
     }
     const [state, updateState] = context.storage.memory("state", {
       initial: { services: [] as QuotaService[], fetchedAt: {} as Record<string, number>, now: Date.now() },
@@ -245,7 +247,7 @@ export default Plugin.define({
         (w) =>
           Number.isFinite(w.usedPercent) &&
           w.usedPercent >= 0 &&
-          (!w.scoped || selected.includes(w.label.toLowerCase())),
+          (!w.scoped || selected.includes(displayLabel(w.label).toLowerCase())),
       )
     }
 
@@ -331,6 +333,7 @@ export default Plugin.define({
       const windows = windowViews(service)
       const { alert, note } = extraParts(service)
       if (windows.length === 0 && !alert && !note) return []
+      // One spare cell absorbs terminal cell rounding; the box itself has no padding or border.
       const available = Math.max(0, width - 1)
       const fits = (parts: Part[]) => textWidth(parts) <= available
 
@@ -397,7 +400,7 @@ export default Plugin.define({
         if (candidate) return candidate
       }
 
-      // Last resort: the most used window and finally its percentage, before a clipped note.
+      // Last resort: the most used window and finally its percentage, before a clipped warning.
       const top = ranked[0]
       if (top) {
         for (const label of [`${top.short} ${Math.round(top.percent)}%`, `${Math.round(top.percent)}%`]) {

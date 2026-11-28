@@ -41,8 +41,8 @@ Use `/quota` to view available quotas for all supported providers:
 
 ### Display settings
 
-Use `/quota-footer` to show or hide the bars and set an alert for expiring
-OpenAI reset credits:
+Use `/quota-footer` to show or hide the quota footer and set an alert for
+expiring OpenAI reset credits:
 
 ![Quota footer settings](docs/images/quota-footer.svg)
 

@@ -356,9 +356,9 @@ export default Plugin.define({
       }
       const sizes = Array.from({ length: windows.length }, (_, index) => windows.length - index)
 
-      // An expiring reset credit is time sensitive, so it wins over window count when it can share the
-      // line with at least one window. The compact rate-limit note is the first thing to drop. A shortened
-      // alert keeps a long scoped label visible in the same line.
+      // An expiring reset credit is time sensitive, so it wins over window count and is shown alone when
+      // no window fits. The compact rate-limit note is the first thing to drop. A shortened alert keeps a
+      // long scoped label visible in the same line.
       if (alert) {
         for (const count of sizes) {
           const body = subset(count)
@@ -386,6 +386,7 @@ export default Plugin.define({
           const candidate = attempt([window], [alert.short])
           if (candidate) return candidate
         }
+        if (fits([alert.full])) return [alert.full]
         if (fits([alert.short])) return [alert.short]
       }
 

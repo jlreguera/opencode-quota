@@ -115,7 +115,9 @@ const isoToMs = (value: unknown) => {
 
 // Fail loudly on an unexpected shape instead of showing a made-up 0%.
 function percent(value: unknown): number {
-  if (typeof value !== "number") throw new Error("unrecognized response")
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error("unrecognized response")
+  }
   return value
 }
 

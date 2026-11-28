@@ -1,5 +1,5 @@
 /** @jsxImportSource @opentui/solid */
-import { createSignal } from "solid-js"
+import { createEffect, createSignal, on, onCleanup, onMount } from "solid-js"
 import { Plugin } from "@opencode/plugin/tui"
 import { Quota, type QuotaService } from "./rpc.js"
 
@@ -22,17 +22,56 @@ const DANGER_AT = 95
 const FEEDBACK_FALLBACK = { success: "#7fd88f", warning: "#f5a742", error: "#e06c75" }
 
 const BAR_WIDTH = 10
+const FOOTER_LEAD = "  "
+
+// OpenCode runs the TUI in Bun. stringWidth is the renderer's cell count: wide glyphs take two cells and
+// combining marks take none, unlike String.length.
+const bun = (globalThis as { Bun?: { stringWidth?: (text: string) => number } }).Bun
+const cellWidth = (text: string): number => {
+  const width = typeof bun?.stringWidth === "function" ? bun.stringWidth(text) : undefined
+  return typeof width === "number" && width >= 0 ? width : [...text].length
+}
+
+// Clip text to a cell budget, keeping one cell for the ellipsis.
+const clipText = (text: string, max: number): string => {
+  if (max <= 0) return ""
+  if (cellWidth(text) <= max) return text
+  if (max === 1) return "…"
+  let result = ""
+  let width = 0
+  for (const char of text) {
+    const next = cellWidth(char)
+    if (width + next > max - 1) break
+    result += char
+    width += next
+  }
+  return `${result}…`
+}
+
+const clipPart = (part: Part, max: number): Part[] => {
+  const text = clipText(part.text, max)
+  return text ? [{ ...part, text }] : []
+}
+
+// Scoped windows are labelled with a model display name. The footer needs a stable short label; the
+// sidebar and /quota keep the provider's full label.
+const shortLabel = (label: string): string => {
+  const known = SHORT[label]
+  if (known) return known
+  const first = label.trim().split(/\s+/)[0] || label
+  return clipText(first, 8)
+}
 
 // Progressively simpler layouts for the one-line footer. The first one that fits the measured width wins.
-type WindowView = { short: string; percent: number; eta: string; fg: string }
-type WindowStyle = { bar: number; eta: boolean; label: boolean; sep: string; lead: string }
-const FOOTER_STYLES: WindowStyle[] = [
-  { bar: 10, eta: true, label: true, sep: "  ·  ", lead: "  " },
-  { bar: 8, eta: true, label: true, sep: " · ", lead: "  " },
-  { bar: 6, eta: true, label: true, sep: " · ", lead: "  " },
-  { bar: 4, eta: true, label: true, sep: " · ", lead: "  " },
-  { bar: 0, eta: true, label: true, sep: " · ", lead: "  " },
-  { bar: 0, eta: false, label: true, sep: " · ", lead: "  " },
+type WindowView = { short: string; percent: number; resetsAt: number | null; eta?: string; fg: string }
+type WindowStyle = { bar: number; eta: boolean; sep: string }
+const FOOTER_STYLES: readonly WindowStyle[] = [
+  { bar: BAR_WIDTH, eta: true, sep: "  ·  " },
+  { bar: 8, eta: true, sep: " · " },
+  { bar: 6, eta: true, sep: " · " },
+  { bar: 4, eta: true, sep: " · " },
+  { bar: 0, eta: true, sep: " · " },
+  { bar: 0, eta: false, sep: " · " },
 ]
 
 const Parts = (parts: Part[]) =>
@@ -43,7 +82,7 @@ const Parts = (parts: Part[]) =>
   ))
 
 function eta(resetsAt: number | null, now = Date.now()): string {
-  if (resetsAt === null) return "-"
+  if (resetsAt === null) return "unknown"
   const minutes = Math.max(0, Math.round((resetsAt - now) / 60_000))
   const days = Math.floor(minutes / 1440)
   const hours = Math.floor((minutes % 1440) / 60)
@@ -52,10 +91,13 @@ function eta(resetsAt: number | null, now = Date.now()): string {
 }
 
 // Shown while a provider is rate limited: when its data is from and how long until it is asked again.
-function limitNote(service: QuotaService, now: number): string | undefined {
-  if (service.retryAt === undefined) return undefined
+// The compact form is for the footer, where every column counts; once the retry time has passed the note
+// disappears instead of staying forever.
+function limitNote(service: QuotaService, now: number, compact = false): string | undefined {
+  if (service.retryAt === undefined || service.retryAt <= now) return undefined
+  if (compact) return `retry ${eta(service.retryAt, now)}`
   const parts = [service.fetchedAt === undefined ? "no data" : `data from ${clock.format(service.fetchedAt)}`]
-  if (service.retryAt > now) parts.push(`retry in ${eta(service.retryAt, now)}`)
+  parts.push(`retry in ${eta(service.retryAt, now)}`)
   return parts.join(" · ")
 }
 
@@ -78,9 +120,6 @@ export default Plugin.define({
     })
     // Whether the sidebar block is mounted, i.e. the sidebar is open. Only the top line reads it.
     const [ui, updateUi] = context.storage.memory("ui", { initial: { sidebar: false } })
-    // Used to notice the sidebar closing; if it cannot be loaded the sidebar is never reported as open.
-    let onCleanup: ((fn: () => void) => void) | undefined
-    import("solid-js").then((solid) => void (onCleanup = solid.onCleanup)).catch(() => {})
     // Older stores have no `show`; it counts as on.
     const showQuota = () => settings.show !== false
     const [state, updateState] = context.storage.memory("state", {
@@ -157,13 +196,15 @@ export default Plugin.define({
     const trackColor = () => themed(["background", "raised", "max"], "#4a4a4a")
 
     // "32%" centered in the bar width, drawn white over a gray track with the used part filled in the level color.
+    // The label is clipped to the bar so an unexpected 1000% cannot make the padding negative.
     const barParts = (percent: number, width = BAR_WIDTH): Part[] => {
-      const label = `${Math.round(percent)}%`
-      const padded = " ".repeat(Math.floor((width - label.length) / 2)) + label
-      const text = padded.padEnd(width)
-      const filled = Math.max(0, Math.min(width, Math.round((percent / 100) * width)))
+      const value = Number.isFinite(percent) ? percent : 0
+      const label = `${Math.round(value)}%`.slice(0, Math.max(0, width))
+      const padded = " ".repeat(Math.max(0, Math.floor((width - label.length) / 2))) + label
+      const text = padded.padEnd(width).slice(0, width)
+      const filled = Math.max(0, Math.min(width, Math.round((Math.max(0, value) / 100) * width)))
       return [
-        { text: text.slice(0, filled), fg: textColor(), bg: colorFor(percent) },
+        { text: text.slice(0, filled), fg: textColor(), bg: colorFor(value) },
         { text: text.slice(filled), fg: textColor(), bg: trackColor() },
       ].filter((part) => part.text.length > 0)
     }
@@ -174,46 +215,52 @@ export default Plugin.define({
     }
 
     // A window for one model (e.g. "Fable") shows when the selected model's id or name contains it, any case.
-    const windowViews = (service: QuotaService): WindowView[] => {
+    const visibleWindows = (service: QuotaService) => {
       const { model, name } = modelRef()
       const selected = `${model} ${name}`.toLowerCase()
-      return service.windows
-        .filter((w) => !w.scoped || selected.includes(w.label.toLowerCase()))
-        .map((w) => ({
-          short: SHORT[w.label] ?? w.label,
-          percent: w.usedPercent,
-          eta: eta(w.resetsAt, state.now),
-          fg: colorFor(w.usedPercent),
-        }))
+      return service.windows.filter((w) => !w.scoped || selected.includes(w.label.toLowerCase()))
     }
 
-    const extraParts = (service: QuotaService): Part[] => {
-      const now = state.now
-      const extras: Part[] = []
-      const note = limitNote(service, now)
-      if (note) extras.push({ text: note, fg: feedback("warning") })
-      const alertMs = settings.resetAlertHours * 3_600_000
-      if (alertMs > 0) {
-        const next = service.resetExpiries?.find((ms) => ms > now)
-        if (next !== undefined && next - now < alertMs) {
-          extras.push({ text: `reset expires in ${eta(next, now)}`, fg: feedback("warning") })
+    const windowViews = (service: QuotaService): WindowView[] =>
+      visibleWindows(service).map((w) => {
+        const percent = Number.isFinite(w.usedPercent) ? Math.max(0, w.usedPercent) : 0
+        return {
+          short: shortLabel(w.label),
+          percent,
+          resetsAt: w.resetsAt,
+          eta: w.resetsAt === null ? undefined : eta(w.resetsAt, state.now),
+          fg: colorFor(percent),
         }
+      })
+
+    const resetAlert = (service: QuotaService, now: number): Part | undefined => {
+      const hours = settings.resetAlertHours
+      if (!Number.isFinite(hours) || hours <= 0) return undefined
+      const alertMs = hours * 3_600_000
+      const next = service.resetExpiries?.find((ms) => ms > now)
+      if (next === undefined || next - now >= alertMs) return undefined
+      return { text: `reset credit ${eta(next, now)}`, fg: feedback("warning") }
+    }
+
+    const extraParts = (service: QuotaService): { alert?: Part; note?: Part } => {
+      const noteText = limitNote(service, state.now, true)
+      return {
+        alert: resetAlert(service, state.now),
+        note: noteText ? { text: noteText, fg: feedback("warning") } : undefined,
       }
-      return extras
     }
 
     const windowParts = (windows: WindowView[], style: WindowStyle): Part[] => {
-      const parts: Part[] = style.lead ? [{ text: style.lead, fg: mutedColor() }] : []
+      const parts: Part[] = [{ text: FOOTER_LEAD, fg: mutedColor() }]
       windows.forEach((w, index) => {
         if (index > 0) parts.push({ text: style.sep, fg: mutedColor() })
         if (style.bar > 0) {
-          if (style.label) parts.push({ text: `${w.short} `, fg: w.fg })
-          parts.push(...barParts(w.percent, style.bar))
-          if (style.eta) parts.push({ text: ` ${w.eta}`, fg: w.fg })
+          parts.push({ text: `${w.short} `, fg: w.fg }, ...barParts(w.percent, style.bar))
+          if (style.eta && w.eta) parts.push({ text: ` ${w.eta}`, fg: w.fg })
           return
         }
-        parts.push({ text: `${style.label ? `${w.short} ` : ""}${Math.round(w.percent)}%`, fg: w.fg })
-        if (style.eta) parts.push({ text: ` ${w.eta}`, fg: w.fg })
+        parts.push({ text: `${w.short} ${Math.round(w.percent)}%`, fg: w.fg })
+        if (style.eta && w.eta) parts.push({ text: ` ${w.eta}`, fg: w.fg })
       })
       return parts
     }
@@ -227,7 +274,7 @@ export default Plugin.define({
       return parts
     }
 
-    const textWidth = (parts: Part[]) => parts.reduce((total, part) => total + [...part.text].length, 0)
+    const textWidth = (parts: Part[]) => parts.reduce((total, part) => total + cellWidth(part.text), 0)
 
     // Quota of the current conversation's model: only the windows the user enabled, nothing when unknown or failing.
     // Each window is drawn in a single level color (name, bar and reset time) so it reads as one unit.
@@ -239,35 +286,54 @@ export default Plugin.define({
       // A rate limited service still shows its last data (or just the wait); any other error shows nothing.
       if (!service || (service.error && service.retryAt === undefined)) return []
       const windows = windowViews(service)
-      const extras = extraParts(service)
-      if (windows.length === 0 && extras.length === 0) return []
+      const { alert, note } = extraParts(service)
+      if (windows.length === 0 && !alert && !note) return []
       const available = Math.max(0, width - 1)
       const fits = (parts: Part[]) => textWidth(parts) <= available
 
-      // Without windows there is nothing to shrink; show the warnings if they fit, clipped otherwise.
-      if (windows.length === 0) {
-        const candidate = withExtras([], extras, " · ")
-        return fits(candidate) ? candidate : extras.slice(0, 1)
+      // Truncation keeps the most used window: a nearly exhausted weekly quota must not hide behind a
+      // freshly reset 5h one. Full layouts keep the provider's order.
+      const ranked = [...windows].sort(
+        (a, b) => b.percent - a.percent || (a.resetsAt ?? Infinity) - (b.resetsAt ?? Infinity),
+      )
+      const subset = (count: number) => {
+        const keep = new Set(ranked.slice(0, count))
+        return windows.filter((w) => keep.has(w))
+      }
+      const attempt = (body: WindowView[], extras: Part[]): Part[] | undefined => {
+        for (const style of FOOTER_STYLES) {
+          const candidate = withExtras(windowParts(body, style), extras, style.sep)
+          if (fits(candidate)) return candidate
+        }
+        return undefined
+      }
+      const sizes = Array.from({ length: windows.length }, (_, index) => windows.length - index)
+
+      // An expiring reset credit is time sensitive, so it wins over window count when it can share the
+      // line with at least one window. The compact rate-limit note is the first thing to drop.
+      if (alert) {
+        for (const count of sizes) {
+          const body = subset(count)
+          const candidate = (note ? attempt(body, [alert, note]) : undefined) ?? attempt(body, [alert])
+          if (candidate) return candidate
+        }
+        const clipped = clipPart(alert, available)
+        if (clipped.length > 0) return clipped
       }
 
-      for (const style of FOOTER_STYLES) {
-        const candidate = withExtras(windowParts(windows, style), extras, style.sep)
-        if (fits(candidate)) return candidate
+      // Without an alert, usage wins over the rate-limit note; the note still gets the first chance.
+      for (const count of sizes) {
+        const body = subset(count)
+        const candidate = attempt(body, note ? [note] : []) ?? attempt(body, [])
+        if (candidate) return candidate
+      }
+      if (note) {
+        const clipped = clipPart(note, available)
+        if (clipped.length > 0) return clipped
       }
 
-      // Drop trailing windows before dropping labels, so a narrow footer stays readable.
-      const compact = FOOTER_STYLES[FOOTER_STYLES.length - 1]
-      for (let count = windows.length - 1; count >= 1; count--) {
-        const candidate = withExtras(windowParts(windows.slice(0, count), compact), extras, compact.sep)
-        if (fits(candidate)) return candidate
-      }
-
-      // Extremely narrow: keep a warning if there is one; otherwise the most used window and finally its percentage.
-      if (extras.length > 0) {
-        const candidate = withExtras([], extras, " · ")
-        return fits(candidate) ? candidate : extras.slice(0, 1)
-      }
-      const top = windows.toSorted((a, b) => b.percent - a.percent)[0]
+      // Last resort: the most used window and finally its percentage.
+      const top = ranked[0]
       if (top) {
         for (const label of [`${top.short} ${Math.round(top.percent)}%`, `${Math.round(top.percent)}%`]) {
           const candidate: Part[] = [{ text: ` ${label}`, fg: top.fg }]
@@ -279,39 +345,44 @@ export default Plugin.define({
 
     // One provider's block: the title in the text color so it stands out, then each window in its level color.
     // Elements can only be created while rendering, so this is called from inside a render callback.
-    const serviceBlock = (service: QuotaService, labelWidth: number, etaWidth: number, compact = false, now = state.now) => (
-      <box flexDirection="column">
-        <text fg={textColor()}>{service.name}</text>
-        {service.error ? <text fg={feedback("error")}>{`  error: ${service.error}`}</text> : null}
-        {limitNote(service, now) ? <text fg={feedback("warning")}>{`  ${limitNote(service, now)}`}</text> : null}
-        {service.windows.map((w) => {
-          const fg = colorFor(w.usedPercent)
-          const time = eta(w.resetsAt).padStart(etaWidth)
-          return (
-            <box flexDirection="row">
-              {Parts([
-                { text: `  ${w.label.padEnd(labelWidth)}  `, fg },
-                ...barParts(w.usedPercent),
-                { text: compact ? ` ${time}` : `  reset ${time}`, fg },
-              ])}
-            </box>
-          )
-        })}
-        {(service.notes ?? []).map((note) => (
-          <text fg={textColor()}>{`  ${note}`}</text>
-        ))}
-      </box>
-    )
+    const serviceBlock = (service: QuotaService, labelWidth: number, etaWidth: number, compact = false, now = state.now) => {
+      const alert = resetAlert(service, now)
+      const note = limitNote(service, now)
+      return (
+        <box flexDirection="column">
+          <text fg={textColor()}>{service.name}</text>
+          {service.error ? <text fg={feedback("error")}>{`  error: ${service.error}`}</text> : null}
+          {note ? <text fg={feedback("warning")}>{`  ${note}`}</text> : null}
+          {alert ? <text fg={feedback("warning")}>{`  ${alert.text}`}</text> : null}
+          {service.windows.map((w) => {
+            const fg = colorFor(w.usedPercent)
+            const time = eta(w.resetsAt).padStart(etaWidth)
+            return (
+              <box flexDirection="row">
+                {Parts([
+                  { text: `  ${w.label.padEnd(labelWidth)}  `, fg },
+                  ...barParts(w.usedPercent),
+                  { text: compact ? ` ${time}` : `  reset ${time}`, fg },
+                ])}
+              </box>
+            )
+          })}
+          {(service.notes ?? []).map((note) => (
+            <text fg={textColor()}>{`  ${note}`}</text>
+          ))}
+        </box>
+      )
+    }
 
-    // The sidebar: the current model's provider with all its windows, as /quota shows it but for that one provider.
+    // The sidebar: the current model's provider with its visible windows, as /quota shows it but for that one provider.
     const sidebarContent = () => {
-      const { provider } = modelRef()
-      const service = state.services.find((s) => s.providers.includes(provider))
+      const service = currentService()
       if (!service) return null
-      const labelWidth = Math.max(0, ...service.windows.map((w) => w.label.length))
+      const windows = visibleWindows(service)
+      const labelWidth = Math.max(0, ...windows.map((w) => w.label.length))
       // Reading state.now also makes the block re-render each minute, keeping the times current.
-      const etaWidth = Math.max(0, ...service.windows.map((w) => eta(w.resetsAt, state.now).length))
-      return serviceBlock(service, labelWidth, etaWidth, true)
+      const etaWidth = Math.max(0, ...windows.map((w) => eta(w.resetsAt, state.now).length))
+      return serviceBlock({ ...service, windows }, labelWidth, etaWidth, true)
     }
 
     // The /quota panel: same colors and bar as the footer. Titles use the bar's text color to stand out.
@@ -402,16 +473,17 @@ export default Plugin.define({
       return (
         <box
           flexDirection="row"
-          flexWrap="nowrap"
+          flexWrap="no-wrap"
           overflow="hidden"
           width="100%"
           onSizeChange={function () {
+            // Border-box width; this box has no padding or border.
             const next = this.width
             if (Number.isFinite(next) && next > 0 && next !== width()) setWidth(next)
           }}
         >
           {footerParts(width()).map((part) => (
-            <text fg={part.fg} bg={part.bg}>
+            <text fg={part.fg} bg={part.bg} wrapMode="none" flexShrink={0}>
               {part.text}
             </text>
           ))}
@@ -424,20 +496,31 @@ export default Plugin.define({
       // An empty box takes no row; the component measures the slot width before choosing a layout.
       render: () => <Footer />,
     })
+    // This slot only renders while the sidebar is open, which is how the top line knows to step aside.
+    // Registering the cleanup on mount (not on every render) stops the flag from accumulating callbacks.
+    const Sidebar = () => {
+      onMount(() => {
+        updateUi((draft) => void (draft.sidebar = true))
+        onCleanup(() => updateUi((draft) => void (draft.sidebar = false)))
+      })
+      return <box flexDirection="column">{sidebarContent()}</box>
+    }
     const unregisterSidebar = context.ui.slot({
       append: "sidebar.content",
-      render: () => {
-        // This slot only renders while the sidebar is open, which is how the top line knows to step aside.
-        if (onCleanup) {
-          updateUi((draft) => void (draft.sidebar = true))
-          onCleanup(() => updateUi((draft) => void (draft.sidebar = false)))
-        }
-        return <box flexDirection="column">{sidebarContent()}</box>
-      },
+      render: () => <Sidebar />,
     })
     const stopEvents = context.data.on("session.execution.succeeded", () => void refresh())
     // Keeps the remaining times current between refreshes; it makes no network calls.
     const tick = setInterval(() => updateState((draft) => void (draft.now = Date.now())), 60_000)
+    // A model switch can change the provider; refresh its quota without waiting for the next turn.
+    createEffect(
+      on(
+        () => modelRef().provider,
+        (provider) => {
+          if (provider) void refresh(provider)
+        },
+      ),
+    )
     void refresh()
 
     return () => {

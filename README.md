@@ -22,9 +22,10 @@ Usage bars and reset times for the current model appear above the prompt:
 
 ![Example quota status above the prompt](docs/images/quota-status.svg)
 
-The line adapts to the available width: it shortens the bars, then drops
-reset times, then keeps only the leading windows, and finally shows a single
-percentage.
+The line adapts to the available width: it shortens the bars, then drops reset
+times, then shows percentages, and finally keeps the most used windows.
+Rate-limit and reset-credit notices take priority when they fit, and the text
+is clipped to one line if even the shortest form is too wide.
 
 When the sidebar is open, the quota appears there instead:
 
@@ -39,7 +40,7 @@ Use `/quota` to view available quotas for all supported providers:
 ### Display settings
 
 Use `/quota-footer` to show or hide the bars and set an alert for expiring
-OpenAI resets:
+OpenAI reset credits:
 
 ![Quota footer settings](docs/images/quota-footer.svg)
 

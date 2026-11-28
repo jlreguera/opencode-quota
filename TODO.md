@@ -11,6 +11,8 @@
 - [ ] Improve resilience to unofficial endpoint changes with synthetic response
   fixtures covering missing fields, new quota windows, unexpected percentages,
   and error responses. Represent unknown usage as unavailable, never as 0% used.
+- [ ] Add a typecheck and unit tests for the footer layout chooser, including
+  width boundaries, warning priority, wide labels and empty/failed services.
 
 ## Research
 
@@ -25,8 +27,8 @@
 
 - Optional notifications when usage crosses configurable thresholds, once per
   threshold and quota window.
-- Choose between used and remaining quota, and select which windows appear in
-  the compact view.
+- Choose between used and remaining quota. The compact view now keeps the most
+  used windows automatically; manual window selection remains open.
 - Manually refresh the current provider, clearly indicating fresh results,
   cached results, or the required wait, while respecting provider retry limits.
 

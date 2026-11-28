@@ -13,6 +13,10 @@
   and error responses. Represent unknown usage as unavailable, never as 0% used.
 - [ ] Add a typecheck and unit tests for the footer layout chooser, including
   width boundaries, warning priority, wide labels and empty/failed services.
+- [ ] Select the footer style from fixed-width fields or width bands so a
+  changing ETA or percentage does not reflow the line at a fixed width.
+- [ ] Verify the footer with session tabs that use different models; it
+  currently follows the focused composer's model.
 
 ## Research
 

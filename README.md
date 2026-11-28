@@ -22,10 +22,12 @@ Usage bars and reset times for the current model appear above the prompt:
 
 ![Example quota status above the prompt](docs/images/quota-status.svg)
 
-The line adapts to the available width: it shortens the bars, then drops reset
-times, then shows percentages, and finally keeps the most used windows.
-Rate-limit and reset-credit notices take priority when they fit, and the text
-is clipped to one line if even the shortest form is too wide.
+The line adapts to the available width: it shortens the bars, then switches to
+percentages with reset times, then to percentages, and finally keeps the most
+used windows, down to one. An expiring reset-credit alert stays ahead of window
+count; a rate-limit note is shown only when it does not cost a window. The line
+never wraps; a notice is clipped to the available width and if no form fits the
+line is hidden.
 
 When the sidebar is open, the quota appears there instead:
 
